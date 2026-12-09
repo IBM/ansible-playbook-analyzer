@@ -3,11 +3,15 @@ import os
 import json
 import yaml
 import shutil
-import requests
 import re
+import hashlib
+import tarfile
+import tempfile
 from logging import getLogger, config
 from ansible.cli.galaxy import GalaxyCLI
 from ansible.cli.galaxy import validate_collection_path, find_existing_collections
+from ansible.errors import AnsibleError
+from ansible.galaxy.api import GalaxyError, _urljoin
 from ansible.galaxy.collection.concrete_artifact_manager import (
     ConcreteArtifactsManager,
 )
@@ -35,8 +39,13 @@ class CollectionDependencyAnalyzer:
                 os.mkdir(tmp)
             self.tmp_dir = tmp
         
-        concrete_artifact_manager = ConcreteArtifactsManager(os.getcwd(), validate_certs=False)
+        # Artifacts fetched for verification go to a private scratch dir
+        # (not the CWD), and TLS certificates are validated.
+        self._artifact_work_dir = tempfile.TemporaryDirectory(prefix="apa-artifacts-")
+        concrete_artifact_manager = ConcreteArtifactsManager(
+            to_bytes(self._artifact_work_dir.name), validate_certs=True)
         self.camanager = concrete_artifact_manager
+        self.rules = self.load_policy(self.policy)
         galaxy_args = ['ansible-galaxy', 'collection', 'install', '-r', self.requirements_file,
                    '-p', self.tmp_dir]
         self.gcli = GalaxyCLI(args=galaxy_args)
@@ -69,8 +78,16 @@ class CollectionDependencyAnalyzer:
             version = collection.ver
             local_path = to_text(collection.src)
             repository, dependencies = self.analyze_manifest_file(local_path)
-            download_count, score, survey_count, deprecated = self.get_state_from_galaxy(namespace, name, version)
             dinfo = self.get_download_info(namespace, name, version, depmap_data)
+            verification = self.verify_collection(namespace, name, version, local_path, dinfo)
+            # Galaxy statistics describe one specific Galaxy artifact. Attach
+            # them only when the installed bytes are proven to be that
+            # artifact; never on the strength of the self-asserted name.
+            if verification["galaxy_artifact"]:
+                download_count, score, survey_count, deprecated = self.get_state_from_galaxy(
+                    verification["galaxy_api"], namespace, name)
+            else:
+                download_count, score, survey_count, deprecated = "", "", "", None
             # Data to be used for verification
             cdata = {"name": name, 
             "namespace": namespace, 
@@ -79,30 +96,59 @@ class CollectionDependencyAnalyzer:
                 "local_path": local_path,
                 "repository": repository,
                 "dependencies": dependencies,
-                "sha256_hash": dinfo["sha256_hash"],
-                "type": dinfo["type"],
-                "src": dinfo["src"]
+                "sha256_hash": dinfo["sha256_hash"] if dinfo else "",
+                "type": dinfo["type"] if dinfo else "",
+                "src": dinfo["src"] if dinfo else ""
+            },
+            "verification": {
+                "verified": verification["verified"],
+                "method": verification["method"],
+                "reason": verification["reason"]
             },
             "state":{
                 "download_count": download_count,
                 "community_score": score,
-                "community_survey_count": survey_count
+                "community_survey_count": survey_count,
+                "deprecated": deprecated
             }
             }
             # check dependency
-            validate_res = self.validate_collection(self.policy, cdata)
+            validate_res = self.validate_collection(self.rules, cdata)
             cdata["valid"] = validate_res
             analyzed_collections.append(cdata)
         return analyzed_collections
     
-    def validate_collection(self, policy, collection):
-        valid = False
+    def load_policy(self, policy):
         with open(policy) as f:
-            rules = yaml.load(f)
+            rules = yaml.safe_load(f) or {}
         msg = 'policy: {}'.format(rules)
         logger.debug(msg)
+        return rules
+
+    def find_policy_pin(self, namespace, name, version):
+        """Return the operator-pinned sha256 for namespace.name:version, if any.
+
+        Pins live in the policy file (operator-controlled), never in the
+        requirements file (the untrusted input under analysis).
+        """
+        for pin in self.rules.get("pinned_artifacts") or []:
+            if (str(pin.get("namespace")) == namespace and str(pin.get("name")) == name
+                    and str(pin.get("version")) == version and pin.get("sha256")):
+                return str(pin["sha256"]).strip().lower()
+        return None
+
+    def validate_collection(self, rules, collection):
+        valid = False
+        # fail closed: an artifact whose identity is not bound to its bytes
+        # is invalid regardless of the namespace/name in its manifest
+        if not collection.get("verification", {}).get("verified"):
+            msg = '{}.{}: unverified artifact ({})'.format(
+                collection["namespace"], collection["name"],
+                collection.get("verification", {}).get("reason"))
+            logger.warning(msg)
+            return False
         # check allow condition
-        for rule in rules["allow_condition"]:
+        for rule in rules.get("allow_condition") or []:
             dc = False
             cs = False
             csc = False
@@ -129,7 +175,7 @@ class CollectionDependencyAnalyzer:
         # check whitelist
         if not valid:
             logger.debug("whitelist check...")
-            for rule in rules["allow_list"]:
+            for rule in rules.get("allow_list") or []:
                 name_match = False
                 ns_match = False
                 if "name" in rule:
@@ -193,11 +239,32 @@ class CollectionDependencyAnalyzer:
         for _, concrete_coll_pin in dep_map.copy().items():
             msg = '{} : type:{}'.format(to_text(concrete_coll_pin), concrete_coll_pin.type)
             logger.debug(msg)
-            if concrete_coll_pin.is_file:
-                ccp = {"name":to_text(concrete_coll_pin), "src": concrete_coll_pin.src, "ver": concrete_coll_pin.ver, "type":concrete_coll_pin.type , "sha256_hash": ""}
-            elif concrete_coll_pin.type == "galaxy":
-                url, sha256_hash, _ = self.camanager._galaxy_collection_cache[concrete_coll_pin]
-                ccp = {"name":to_text(concrete_coll_pin), "src": url, "ver": concrete_coll_pin.ver, "type":concrete_coll_pin.type ,"sha256_hash": sha256_hash}
+            ccp = {"name": to_text(concrete_coll_pin), "src": to_text(concrete_coll_pin.src),
+                   "ver": concrete_coll_pin.ver, "type": concrete_coll_pin.type,
+                   "sha256_hash": "", "expected_sha256": "", "artifact_path": None,
+                   "galaxy_api": None, "configured_galaxy": False, "error": ""}
+            try:
+                if concrete_coll_pin.is_file or concrete_coll_pin.is_url:
+                    # hash the artifact bytes themselves
+                    b_path = self.camanager.get_artifact_path(concrete_coll_pin)
+                    ccp["artifact_path"] = to_text(b_path)
+                    ccp["sha256_hash"] = self.sha256_file(b_path)
+                elif concrete_coll_pin.type == "galaxy":
+                    url, sha256_hash, _ = self.camanager._galaxy_collection_cache[concrete_coll_pin]
+                    ccp["src"] = url
+                    ccp["expected_sha256"] = sha256_hash
+                    ccp["galaxy_api"] = concrete_coll_pin.src
+                    ccp["configured_galaxy"] = self.is_configured_galaxy_server(concrete_coll_pin.src)
+                    # download (ansible verifies against the Galaxy-supplied
+                    # hash) and hash it again ourselves
+                    b_path = self.camanager.get_galaxy_artifact_path(concrete_coll_pin)
+                    ccp["artifact_path"] = to_text(b_path)
+                    ccp["sha256_hash"] = self.sha256_file(b_path)
+                else:
+                    # git / dir / subdirs: no single artifact to hash
+                    ccp["error"] = "source type '{}' cannot be bound to an artifact hash".format(concrete_coll_pin.type)
+            except (AnsibleError, RuntimeError, OSError) as err:
+                ccp["error"] = "failed to obtain artifact: {}".format(to_text(err))
             logger.debug(ccp)
             collection_urls.append(ccp)
         return collection_urls
@@ -205,8 +272,125 @@ class CollectionDependencyAnalyzer:
     def get_download_info(self, namespace, name, version, download_info):
         di_key = '{}.{}:{}'.format(namespace,name,version)
         dinfo = [di for di in download_info if di['name'] == di_key]
-        dinfo = dinfo[0]
-        return dinfo
+        if not dinfo:
+            return None
+        return dinfo[0]
+
+    @staticmethod
+    def sha256_file(path):
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(65536), b''):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @staticmethod
+    def _read_tar_member(tar_path, member_name):
+        with tarfile.open(to_text(tar_path), mode='r') as tf:
+            member = tf.getmember(member_name)
+            if not member.isfile():
+                raise ValueError('{} is not a regular file in the artifact'.format(member_name))
+            fobj = tf.extractfile(member)
+            return fobj.read()
+
+    def installed_tree_matches_artifact(self, local_path, artifact_path):
+        """True if the installed tree came from exactly this artifact.
+
+        ansible-galaxy installs MANIFEST.json and FILES.json verbatim and
+        checks every installed file against FILES.json, whose hash is in
+        MANIFEST.json. Equal MANIFEST.json + FILES.json therefore bind the
+        installed content to the hashed artifact (and close the gap between
+        the installer's fetch and ours).
+        """
+        for member in ('MANIFEST.json', 'FILES.json'):
+            installed = os.path.join(local_path, member)
+            if not os.path.isfile(installed):
+                return False
+            with open(installed, 'rb') as f:
+                installed_bytes = f.read()
+            if installed_bytes != self._read_tar_member(artifact_path, member):
+                return False
+        return True
+
+    def is_configured_galaxy_server(self, api):
+        """True if api is one of the Galaxy servers configured for ansible-galaxy.
+
+        A requirements file may name any URL as a collection's `source`, and
+        ansible-galaxy then downloads from an ad-hoc server for that URL. Such
+        a server is chosen by the untrusted input under analysis, so the
+        hashes and statistics it publishes prove nothing.
+        """
+        return any(api is server for server in self.gcli.api_servers)
+
+    def galaxy_artifact_sha256(self, namespace, name, version):
+        """(sha256, GalaxyAPI) a configured Galaxy server publishes for namespace.name:version, or (None, None)."""
+        for api in self.gcli.api_servers:
+            try:
+                meta = api.get_collection_version_metadata(namespace, name, version)
+            except (GalaxyError, AnsibleError) as err:
+                logger.debug('galaxy metadata lookup failed on {}: {}'.format(api.api_server, err))
+                continue
+            if meta and meta.artifact_sha256:
+                return str(meta.artifact_sha256).lower(), api
+        return None, None
+
+    def verify_collection(self, namespace, name, version, local_path, dinfo):
+        """Bind the self-asserted identity to the bytes that were installed."""
+        res = {"verified": False, "method": None, "reason": "", "galaxy_artifact": False, "galaxy_api": None}
+        if dinfo is None:
+            res["reason"] = "installed collection does not correspond to any resolved requirement"
+            return res
+        if dinfo.get("error"):
+            res["reason"] = dinfo["error"]
+            return res
+        actual = (dinfo.get("sha256_hash") or "").lower()
+        if not actual or not dinfo.get("artifact_path"):
+            res["reason"] = "artifact hash could not be computed"
+            return res
+        try:
+            if not self.installed_tree_matches_artifact(local_path, dinfo["artifact_path"]):
+                res["reason"] = "installed tree does not match the hashed artifact"
+                return res
+        except (KeyError, ValueError, OSError, tarfile.TarError) as err:
+            res["reason"] = "cannot compare installed tree with artifact: {}".format(err)
+            return res
+
+        if dinfo["type"] == "galaxy" and dinfo.get("configured_galaxy"):
+            expected = (dinfo.get("expected_sha256") or "").lower()
+            if expected and expected == actual:
+                res.update(verified=True, method="galaxy", galaxy_artifact=True,
+                           galaxy_api=dinfo.get("galaxy_api"),
+                           reason="artifact sha256 matches Galaxy-published hash")
+            else:
+                res["reason"] = "artifact sha256 does not match Galaxy-published hash"
+            return res
+
+        # file / url, or galaxy from a server that only the requirements file
+        # names: the manifest identity (and that server's hash) is only a
+        # claim. Accept it if a configured Galaxy server publishes exactly
+        # these bytes under that identity, or if the operator pinned these
+        # bytes in the policy.
+        galaxy_hash, galaxy_api = self.galaxy_artifact_sha256(namespace, name, version)
+        if galaxy_hash and galaxy_hash == actual:
+            res.update(verified=True, method="galaxy_artifact_match", galaxy_artifact=True,
+                       galaxy_api=galaxy_api,
+                       reason="local artifact is byte-identical to the Galaxy artifact")
+            return res
+        pinned = self.find_policy_pin(namespace, name, version)
+        if pinned and pinned == actual:
+            res.update(verified=True, method="policy_pin",
+                       reason="artifact sha256 matches policy pinned_artifacts entry")
+            return res
+        if pinned:
+            res["reason"] = "artifact sha256 does not match policy pin"
+        elif galaxy_hash:
+            res["reason"] = "artifact differs from the Galaxy artifact it claims to be"
+        else:
+            res["reason"] = "no Galaxy artifact or policy pin to bind the artifact to"
+        if dinfo["type"] == "galaxy":
+            res["reason"] += " (downloaded from a Galaxy server that is not configured: {})".format(
+                to_text(getattr(dinfo.get("galaxy_api"), "api_server", dinfo.get("galaxy_api"))))
+        return res
 
     def analyze_manifest_file(self, local_path):
         repository = ""
@@ -219,47 +403,38 @@ class CollectionDependencyAnalyzer:
                 dependencies = info["collection_info"]["dependencies"]
         return repository, dependencies
     
-    def get_galaxy_collections(self,name):
-        # add info "repository", "download "
-        if name != "":
-            api_url = "https://galaxy.ansible.com/api/internal/ui/search/?keywords=KEYWORDS&order_by=-relevance&type=collection"
-            api_url = api_url.replace("KEYWORDS", name)
-            msg = 'api url: {}'.format(api_url)
-            logger.debug(msg)
-        else:
-            api_url = 'https://galaxy.ansible.com/api/internal/ui/search/?type=collection' 
-        response = requests.get(api_url)
-        galaxy_collections = response.json()
-        # print(json.dumps(galaxy_collections, indent=2))
-        # gi = GalaxyInstance('https://galaxy.ansible.com')
-        # libs = gi.libraries.get_libraries()
-        # for collection in self.collections:
-        #     # api_url = "https://usegalaxy.org/api/histories?order=name"
-        #     response = requests.get(api_url)
-        #     print(response.json())
-        return galaxy_collections["collection"]["results"]
+    def get_state_from_galaxy(self, api, namespace, name):
+        """Collection statistics from the Galaxy server that vouched for the artifact.
 
-    def get_state_from_galaxy(self, namespace, name, version):
+        Uses the v3 collection endpoint (Galaxy NG); the legacy
+        /api/internal/ui/search/ API no longer exists. Galaxy NG has no
+        community score or surveys, so those are always reported empty and
+        rules on them cannot be satisfied (fail closed).
+        """
         download_count = ""
         community_score = ""
         community_survey_count = ""
-        deprecated = False
-        galaxy_collections = self.get_galaxy_collections(name)
-        for gc in galaxy_collections:
-            if namespace == gc["namespace"]["name"] and name == gc["name"]:
-                if gc["latest_version"]["version"] != version:
-                    msg = 'version is not matched: installed version {}, latest version {}'.format(version, gc["latest_version"]["version"] )
-                    logger.warning(msg)
-                    return download_count, community_score, community_survey_count, deprecated
-                msg = 'matched collection: {}:{}:{}'.format(gc["namespace"]["name"] , gc["name"], gc["latest_version"]["version"])
-                logger.debug(msg)
-                download_count = gc["download_count"]
-                community_score = gc["community_score"]
-                community_survey_count = gc["community_survey_count"]
-                deprecated = gc["deprecated"]
-                msg = 'matched collection info: download_count:{}, community_score:{}, community_survey_count:{}'.format(download_count, community_score, community_survey_count)
-                logger.debug(msg)
-                return download_count, community_score, community_survey_count, deprecated
+        deprecated = None
+        if api is None:
+            return download_count, community_score, community_survey_count, deprecated
+        try:
+            api_path = api.available_api_versions['v3']
+            url = _urljoin(api.api_server, api_path, 'collections', namespace, name, '/')
+            msg = 'api url: {}'.format(url)
+            logger.debug(msg)
+            data = api._call_galaxy(url, error_context_msg='Error when getting collection stats for {}.{} from {}'.format(
+                namespace, name, api.api_server))
+        except (GalaxyError, AnsibleError, KeyError) as err:
+            logger.warning('failed to get stats for {}.{}: {}'.format(namespace, name, err))
+            return download_count, community_score, community_survey_count, deprecated
+        if data.get("namespace") != namespace or data.get("name") != name:
+            logger.warning('galaxy returned a different collection: {}.{}'.format(data.get("namespace"), data.get("name")))
+            return download_count, community_score, community_survey_count, deprecated
+        if type(data.get("download_count")) is int:
+            download_count = data["download_count"]
+        deprecated = bool(data.get("deprecated", False))
+        msg = 'matched collection info: download_count:{}, deprecated:{}'.format(download_count, deprecated)
+        logger.debug(msg)
         return download_count, community_score, community_survey_count, deprecated
 
     def make_final_dicision(self, collections):
