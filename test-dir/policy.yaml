@@ -9,7 +9,8 @@ allow_list:
 #   name: roles*
 # - namespace: debops
 #   name: debops
-# Artifacts that are not published on Galaxy (type: file / url) are only
+# Artifacts that do not come from a configured Galaxy server (type: file / url,
+# or a `source:` server named only in the requirements file) are only
 # eligible for the rules above when their bytes are bound to their claimed
 # identity, either because they are byte-identical to the Galaxy artifact for
 # that namespace.name:version, or because they are pinned here by sha256.

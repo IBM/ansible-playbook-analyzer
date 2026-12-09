@@ -242,7 +242,7 @@ class CollectionDependencyAnalyzer:
             ccp = {"name": to_text(concrete_coll_pin), "src": to_text(concrete_coll_pin.src),
                    "ver": concrete_coll_pin.ver, "type": concrete_coll_pin.type,
                    "sha256_hash": "", "expected_sha256": "", "artifact_path": None,
-                   "galaxy_api": None, "error": ""}
+                   "galaxy_api": None, "configured_galaxy": False, "error": ""}
             try:
                 if concrete_coll_pin.is_file or concrete_coll_pin.is_url:
                     # hash the artifact bytes themselves
@@ -254,6 +254,7 @@ class CollectionDependencyAnalyzer:
                     ccp["src"] = url
                     ccp["expected_sha256"] = sha256_hash
                     ccp["galaxy_api"] = concrete_coll_pin.src
+                    ccp["configured_galaxy"] = self.is_configured_galaxy_server(concrete_coll_pin.src)
                     # download (ansible verifies against the Galaxy-supplied
                     # hash) and hash it again ourselves
                     b_path = self.camanager.get_galaxy_artifact_path(concrete_coll_pin)
@@ -311,8 +312,18 @@ class CollectionDependencyAnalyzer:
                 return False
         return True
 
+    def is_configured_galaxy_server(self, api):
+        """True if api is one of the Galaxy servers configured for ansible-galaxy.
+
+        A requirements file may name any URL as a collection's `source`, and
+        ansible-galaxy then downloads from an ad-hoc server for that URL. Such
+        a server is chosen by the untrusted input under analysis, so the
+        hashes and statistics it publishes prove nothing.
+        """
+        return any(api is server for server in self.gcli.api_servers)
+
     def galaxy_artifact_sha256(self, namespace, name, version):
-        """(sha256, GalaxyAPI) Galaxy publishes for namespace.name:version, or (None, None)."""
+        """(sha256, GalaxyAPI) a configured Galaxy server publishes for namespace.name:version, or (None, None)."""
         for api in self.gcli.api_servers:
             try:
                 meta = api.get_collection_version_metadata(namespace, name, version)
@@ -344,7 +355,7 @@ class CollectionDependencyAnalyzer:
             res["reason"] = "cannot compare installed tree with artifact: {}".format(err)
             return res
 
-        if dinfo["type"] == "galaxy":
+        if dinfo["type"] == "galaxy" and dinfo.get("configured_galaxy"):
             expected = (dinfo.get("expected_sha256") or "").lower()
             if expected and expected == actual:
                 res.update(verified=True, method="galaxy", galaxy_artifact=True,
@@ -354,9 +365,11 @@ class CollectionDependencyAnalyzer:
                 res["reason"] = "artifact sha256 does not match Galaxy-published hash"
             return res
 
-        # file / url: the manifest identity is only a claim. Accept it if
-        # Galaxy publishes exactly these bytes under that identity, or if
-        # the operator pinned these bytes in the policy.
+        # file / url, or galaxy from a server that only the requirements file
+        # names: the manifest identity (and that server's hash) is only a
+        # claim. Accept it if a configured Galaxy server publishes exactly
+        # these bytes under that identity, or if the operator pinned these
+        # bytes in the policy.
         galaxy_hash, galaxy_api = self.galaxy_artifact_sha256(namespace, name, version)
         if galaxy_hash and galaxy_hash == actual:
             res.update(verified=True, method="galaxy_artifact_match", galaxy_artifact=True,
@@ -374,6 +387,9 @@ class CollectionDependencyAnalyzer:
             res["reason"] = "artifact differs from the Galaxy artifact it claims to be"
         else:
             res["reason"] = "no Galaxy artifact or policy pin to bind the artifact to"
+        if dinfo["type"] == "galaxy":
+            res["reason"] += " (downloaded from a Galaxy server that is not configured: {})".format(
+                to_text(getattr(dinfo.get("galaxy_api"), "api_server", dinfo.get("galaxy_api"))))
         return res
 
     def analyze_manifest_file(self, local_path):
