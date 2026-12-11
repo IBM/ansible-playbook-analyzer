@@ -9,7 +9,8 @@ import tarfile
 import tempfile
 from logging import getLogger, config
 from ansible.cli.galaxy import GalaxyCLI
-from ansible.cli.galaxy import validate_collection_path, find_existing_collections
+from ansible.cli.galaxy import validate_collection_path
+from ansible.galaxy.dependency_resolution.dataclasses import Candidate
 from ansible.errors import AnsibleError
 from ansible.galaxy.api import GalaxyError, _urljoin
 from ansible.galaxy.collection.concrete_artifact_manager import (
@@ -46,8 +47,10 @@ class CollectionDependencyAnalyzer:
             to_bytes(self._artifact_work_dir.name), validate_certs=True)
         self.camanager = concrete_artifact_manager
         self.rules = self.load_policy(self.policy)
+        # --force-with-deps: ansible-core >= 2.16 skips collections already present in the configured
+        # collection paths, so force every requirement and dependency into the private tmp dir.
         galaxy_args = ['ansible-galaxy', 'collection', 'install', '-r', self.requirements_file,
-                   '-p', self.tmp_dir]
+                   '-p', self.tmp_dir, '--force-with-deps']
         self.gcli = GalaxyCLI(args=galaxy_args)
         # self.gcli.run()
 
@@ -214,10 +217,21 @@ class CollectionDependencyAnalyzer:
         collection_path = os.path.join(self.tmp_dir, 'ansible_collections')
         # list all collections
         collection_path = validate_collection_path(collection_path)
+        # ansible-core >= 2.16 find_existing_collections only sees collections importable from the
+        # configured collection paths, so walk the private install dir ourselves.
         if os.path.isdir(collection_path):
-            collections = list(find_existing_collections(
-                collection_path, self.camanager,
-            ))
+            for namespace in sorted(os.listdir(collection_path)):
+                namespace_path = os.path.join(collection_path, namespace)
+                if not os.path.isdir(namespace_path):
+                    continue
+                for name in sorted(os.listdir(namespace_path)):
+                    b_path = to_bytes(os.path.join(namespace_path, name))
+                    if not os.path.isdir(b_path):
+                        continue
+                    try:
+                        collections.append(Candidate.from_dir_path_as_unknown(b_path, self.camanager))
+                    except ValueError as err:
+                        logger.warning(to_text(err))
             logger.debug(collections)
         return collections
 
@@ -233,7 +247,9 @@ class CollectionDependencyAnalyzer:
             concrete_artifacts_manager=self.camanager,
             no_deps=context.CLIARGS['no_deps'],
             allow_pre_release=context.CLIARGS['allow_pre_release'],
-            upgrade=False)
+            upgrade=False,
+            include_signatures=False,
+            offline=False)
         msg = 'resolve_depenency_map: {}'.format(dep_map)
         logger.debug(msg)
         for _, concrete_coll_pin in dep_map.copy().items():
@@ -250,9 +266,10 @@ class CollectionDependencyAnalyzer:
                     ccp["artifact_path"] = to_text(b_path)
                     ccp["sha256_hash"] = self.sha256_file(b_path)
                 elif concrete_coll_pin.type == "galaxy":
-                    url, sha256_hash, _ = self.camanager._galaxy_collection_cache[concrete_coll_pin]
-                    ccp["src"] = url
-                    ccp["expected_sha256"] = sha256_hash
+                    # ansible-core >= 2.19 caches (CollectionVersionMetadata, GalaxyAPI)
+                    metadata, _ = self.camanager._galaxy_collection_cache[concrete_coll_pin]
+                    ccp["src"] = metadata.download_url
+                    ccp["expected_sha256"] = metadata.artifact_sha256
                     ccp["galaxy_api"] = concrete_coll_pin.src
                     ccp["configured_galaxy"] = self.is_configured_galaxy_server(concrete_coll_pin.src)
                     # download (ansible verifies against the Galaxy-supplied
