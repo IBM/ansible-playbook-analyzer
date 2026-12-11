@@ -1,2 +1,2 @@
-ansible==5.2.0
-PyYAML==5.4.1
+ansible==12.2.0
+PyYAML==6.0.4
